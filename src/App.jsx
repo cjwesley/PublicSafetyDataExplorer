@@ -7,6 +7,7 @@ import {
 import { DOW, AGE_BANDS, MONTHS, fromEnriched, fromRaw } from "./decode.js";
 import { toSec } from "./solar.js";
 import { EXT_DIMS, DETAIL_COLS, ColumnStore } from "./columns.js";
+import { fetchDataBlob } from "./load.js";
 
 /* ────────────────────────────────────────────────────────────────────────────
    OAK PARK TRAFFIC STOP RECORD EXPLORER
@@ -81,6 +82,7 @@ export default function App() {
   const [meta, setMeta] = useState({ mode: null, name: "", skipped: 0 });
   const [progress, setProgress] = useState(null);
   const [err, setErr] = useState("");
+  const [auto, setAuto] = useState("fetching"); // "fetching" | "done" | "failed"
   const [tab, setTab] = useState("overview");
   const [yr, setYr] = useState([2004, 2022]);
   const [hrRange, setHrRange] = useState([0, 23]);
@@ -134,6 +136,19 @@ export default function App() {
       error: (e) => { setErr("Parse failed: " + e.message); setProgress(null); },
     });
   }, []);
+
+  /* ── auto-load the repo's dataset on first visit ── */
+  const autoTried = useRef(false);
+  useEffect(() => {
+    if (autoTried.current) return;
+    autoTried.current = true;
+    fetchDataBlob(import.meta.env.BASE_URL + "data/stops.csv.gz")
+      .then((blob) => {
+        setAuto("done");
+        loadFile(new File([blob], "OAK_PARK_TRAFFIC_STOPS_2004_2022_ENRICHED.csv"));
+      })
+      .catch(() => setAuto("failed"));
+  }, [loadFile]);
 
   /* ── populated dimensions & coverage labels ── */
   const populated = useMemo(() => (cols ? cols.populated() : new Set()), [cols]);
@@ -200,7 +215,7 @@ export default function App() {
 
   const hasGeo = useMemo(() => rows && rows.some((r) => r.lat != null && r.lon != null), [rows]);
 
-  if (!rows) return <LoadScreen loadFile={loadFile} progress={progress} err={err} fileRef={fileRef} />;
+  if (!rows) return <LoadScreen loadFile={loadFile} progress={progress} err={err} fileRef={fileRef} auto={auto} />;
 
   const tabs = [
     ["overview", "Overview"], ["explore", "Explore"], ["trends", "Trends"],
@@ -862,8 +877,30 @@ function FieldNotes({ meta }) {
 }
 
 /* ── load screen ── */
-function LoadScreen({ loadFile, progress, err, fileRef }) {
+function LoadScreen({ loadFile, progress, err, fileRef, auto }) {
   const [drag, setDrag] = useState(false);
+  const busy = auto === "fetching" || (auto === "done" && progress != null);
+  if (busy) {
+    return (
+      <div style={{ background: T.paper, minHeight: "100vh", fontFamily: "'IBM Plex Sans', system-ui, sans-serif", color: T.ink }} className="flex items-center justify-center p-6">
+        <div style={{ maxWidth: 620, width: "100%" }}>
+          <div style={{ fontFamily: "'Barlow Condensed', sans-serif", fontWeight: 700, fontSize: 34, lineHeight: 1 }}>TRAFFIC STOP RECORD EXPLORER</div>
+          <div className="text-xs mt-1 mb-5" style={{ color: T.sub, fontFamily: "'IBM Plex Mono', monospace" }}>OAK PARK POLICE · ITSS AGENCY 13014 · 2004–2022 · RUNS ENTIRELY IN YOUR BROWSER</div>
+          <div className="p-8" style={{ border: `1px solid ${T.line}`, background: T.panel }}>
+            <div className="text-sm mb-2">
+              {auto === "fetching" ? "Downloading the Oak Park dataset (6 MB)…" : `Parsing 142,262 stop records… ${progress}%`}
+            </div>
+            <div style={{ height: 6, background: T.faint }}>
+              <div style={{ width: `${auto === "fetching" ? 4 : progress}%`, height: "100%", background: T.indigo, transition: "width 0.3s" }} />
+            </div>
+          </div>
+          <p className="text-xs mt-4" style={{ color: T.sub, lineHeight: 1.6 }}>
+            All 19 years of Illinois Traffic Stop Study records for Oak Park load into your browser; nothing you do here is sent anywhere.
+          </p>
+        </div>
+      </div>
+    );
+  }
   return (
     <div style={{ background: T.paper, minHeight: "100vh", fontFamily: "'IBM Plex Sans', system-ui, sans-serif", color: T.ink }} className="flex items-center justify-center p-6">
       <div style={{ maxWidth: 620, width: "100%" }}>
@@ -895,6 +932,11 @@ function LoadScreen({ loadFile, progress, err, fileRef }) {
           )}
           <input ref={fileRef} type="file" accept=".csv" className="hidden" onChange={(e) => { const f = e.target.files?.[0]; if (f) loadFile(f); }} />
         </div>
+        {auto === "failed" && (
+          <div className="text-sm mt-3" style={{ color: T.oxide }}>
+            Automatic download of the bundled dataset failed — you can still load a CSV manually above.
+          </div>
+        )}
         {err && <div className="text-sm mt-3" style={{ color: T.oxide }}>{err}</div>}
         <p className="text-xs mt-4" style={{ color: T.sub, lineHeight: 1.6 }}>
           142k rows parse in a few seconds on a desktop browser. Nothing is uploaded anywhere; close the tab and it's gone.
