@@ -50,5 +50,8 @@ npm run build      # production build (dist/)
 npm run pack-data  # regenerate public/data/stops.csv.gz from data/
 ```
 
-Pushes to `main` deploy automatically to GitHub Pages via
-`.github/workflows/deploy.yml` (tests must pass first).
+The site is served by GitHub Pages from the `gh-pages` branch. To deploy:
+build (`npm run build`), then publish the `dist/` folder to `gh-pages`.
+An Actions workflow that automates this on every push exists locally
+(`.github/workflows/deploy.yml`) and can be committed once the pushing
+token has the `workflow` scope (`gh auth refresh -s workflow`).
