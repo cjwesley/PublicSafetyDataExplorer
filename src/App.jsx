@@ -6,6 +6,7 @@ import {
 } from "recharts";
 import { DOW, AGE_BANDS, MONTHS, fromEnriched, fromRaw } from "./decode.js";
 import { toSec } from "./solar.js";
+import { EXT_DIMS, DETAIL_COLS, ColumnStore } from "./columns.js";
 
 /* ────────────────────────────────────────────────────────────────────────────
    OAK PARK TRAFFIC STOP RECORD EXPLORER
@@ -47,8 +48,13 @@ const DIMS = [
   { k: "csr", label: "Consent search requested", bool: true },
   { k: "dog", label: "Dog sniff", bool: true },
 ];
-const dimBy = Object.fromEntries(DIMS.map((d) => [d.k, d]));
-const dval = (d, r) => { const v = r[d.k]; if (d.bool) return v ? "Yes" : "No"; return v == null || v === "" ? "—" : v; };
+const EXT = EXT_DIMS.map((d) => ({ ...d, ext: true }));
+const ALL_DIMS = [...DIMS, ...EXT];
+const dimBy = Object.fromEntries(ALL_DIMS.map((d) => [d.k, d]));
+const dval = (d, r, cols) => {
+  if (d.ext) { const v = cols ? cols.get(d.k, r.i) : ""; return v === "" ? "—" : v; }
+  const v = r[d.k]; if (d.bool) return v ? "Yes" : "No"; return v == null || v === "" ? "—" : v;
+};
 
 const METRICS = [
   { k: "count", label: "Stop count" },
@@ -71,6 +77,7 @@ const pct = (n, d) => (d ? (100 * n / d).toFixed(1) + "%" : "–");
 /* ════════════════════════════════════════════════════════════════════════ */
 export default function App() {
   const [rows, setRows] = useState(null);
+  const [cols, setCols] = useState(null);
   const [meta, setMeta] = useState({ mode: null, name: "", skipped: 0 });
   const [progress, setProgress] = useState(null);
   const [err, setErr] = useState("");
@@ -101,8 +108,9 @@ export default function App() {
 
   /* ── load ── */
   const loadFile = useCallback((file) => {
-    setErr(""); setRows(null); setProgress(0);
+    setErr(""); setRows(null); setCols(null); setProgress(0);
     const out = []; let mode = null; let skipped = 0;
+    const store = new ColumnStore();
     Papa.parse(file, {
       header: true, skipEmptyLines: "greedy", worker: false,
       chunk: (res) => {
@@ -112,45 +120,71 @@ export default function App() {
           if (mode === "unknown") { setErr("This CSV doesn't look like an ITSS extract (need DriverRace + DateOfStop columns)."); return; }
         }
         const conv = mode === "enriched" ? fromEnriched : fromRaw;
-        for (const r of res.data) { const c = conv(r); if (c.y) out.push(c); else skipped++; }
+        for (const r of res.data) {
+          const c = conv(r);
+          if (c.y) { store.addRow(r, c); c.i = out.length; out.push(c); } else skipped++;
+        }
         if (res.meta.cursor) setProgress(Math.min(99, Math.round(100 * res.meta.cursor / file.size)));
       },
       complete: () => {
         if (mode === "unknown") { setProgress(null); return; }
-        setRows(out); setMeta({ mode, name: file.name, skipped }); setProgress(null); setTab("overview"); setSel({}); 
+        store.finalize();
+        setCols(store); setRows(out); setMeta({ mode, name: file.name, skipped }); setProgress(null); setTab("overview"); setSel({});
       },
       error: (e) => { setErr("Parse failed: " + e.message); setProgress(null); },
     });
   }, []);
 
+  /* ── populated dimensions & coverage labels ── */
+  const populated = useMemo(() => (cols ? cols.populated() : new Set()), [cols]);
+  const withCoverage = useCallback((d) => {
+    if (!d.ext || !cols) return d;
+    const { y0, y1 } = cols.coverage(d.k);
+    if (y0 == null || (y0 <= yearBounds[0] && y1 >= yearBounds[1])) return d;
+    return { ...d, label: `${d.label} · ${y0}–${y1}` };
+  }, [cols, yearBounds]);
+  const extAvailable = useMemo(() => EXT.filter((d) => populated.has(d.k)).map(withCoverage), [populated, withCoverage]);
+  // Picker option groups: core dims + populated extended dims by registry group
+  const dimGroups = useMemo(() => {
+    const groups = [{ name: "Core", opts: DIMS.map((d) => [d.k, d.label]) }];
+    for (const d of extAvailable) {
+      let g = groups.find((x) => x.name === d.group);
+      if (!g) groups.push(g = { name: d.group, opts: [] });
+      g.opts.push([d.k, d.label]);
+    }
+    return groups;
+  }, [extAvailable]);
+  const filterDims = useMemo(() => [...FILTER_KEYS.map((k) => dimBy[k]), ...extAvailable], [extAvailable]);
+  const filterKeys = useMemo(() => filterDims.map((d) => d.k), [filterDims]);
+
   /* ── filtering ── */
   const filtered = useMemo(() => {
     if (!rows) return [];
-    const active = FILTER_KEYS.filter((k) => sel[k] && sel[k].size);
+    const active = filterDims.filter((d) => sel[d.k] && sel[d.k].size);
     const [y0, y1] = yr, [h0, h1] = hrRange;
     const hourAll = h0 === 0 && h1 === 23;
     return rows.filter((r) => {
       if (r.y < y0 || r.y > y1) return false;
       if (!hourAll) { if (r.hr == null || r.hr < h0 || r.hr > h1) return false; }
-      for (const k of active) { const d = dimBy[k]; if (!sel[k].has(dval(d, r))) return false; }
+      for (const d of active) { if (!sel[d.k].has(dval(d, r, cols))) return false; }
       return true;
     });
-  }, [rows, sel, yr, hrRange]);
+  }, [rows, cols, filterDims, sel, yr, hrRange]);
 
   const optionCounts = useMemo(() => {
     if (!rows) return {};
     const o = {};
-    for (const k of FILTER_KEYS) o[k] = new Map();
-    for (const r of rows) for (const k of FILTER_KEYS) { const v = dval(dimBy[k], r); o[k].set(v, (o[k].get(v) || 0) + 1); }
+    for (const k of filterKeys) o[k] = new Map();
+    for (const r of rows) for (const d of filterDims) { const v = dval(d, r, cols); const m = o[d.k]; m.set(v, (m.get(v) || 0) + 1); }
     return o;
-  }, [rows]);
+  }, [rows, cols, filterDims, filterKeys]);
 
   const toggle = (k, v) => setSel((s) => {
     const n = { ...s }; const set = new Set(n[k] || []);
     set.has(v) ? set.delete(v) : set.add(v); n[k] = set; return n;
   });
   const clearAll = () => { setSel({}); setYr(yearBounds); setHrRange([0, 23]); };
-  const activeFilterCount = FILTER_KEYS.reduce((a, k) => a + (sel[k]?.size || 0), 0) +
+  const activeFilterCount = filterKeys.reduce((a, k) => a + (sel[k]?.size || 0), 0) +
     (yr[0] !== yearBounds[0] || yr[1] !== yearBounds[1] ? 1 : 0) + (hrRange[0] !== 0 || hrRange[1] !== 23 ? 1 : 0);
 
   /* ── shared aggregates ── */
@@ -178,6 +212,7 @@ export default function App() {
       <Header meta={meta} agg={agg} total={rows.length} onNew={() => { setRows(null); setMeta({ mode: null, name: "", skipped: 0 }); }} />
       <div className="flex" style={{ alignItems: "stretch" }}>
         <FilterRail sel={sel} toggle={toggle} clearAll={clearAll} counts={optionCounts}
+          extDims={extAvailable}
           yr={yr} setYr={setYr} bounds={yearBounds} hrRange={hrRange} setHrRange={setHrRange} activeCount={activeFilterCount} />
         <main className="flex-1 px-5 py-4" style={{ minWidth: 0 }}>
           <nav className="flex flex-wrap gap-1 mb-4" role="tablist">
@@ -192,11 +227,11 @@ export default function App() {
             ))}
           </nav>
           {tab === "overview" && <Overview filtered={filtered} agg={agg} />}
-          {tab === "explore" && <Explore filtered={filtered} pivot={pivot} setPivot={setPivot} />}
-          {tab === "trends" && <Trends filtered={filtered} dim={trendDim} setDim={setTrendDim} share={trendShare} setShare={setTrendShare} />}
+          {tab === "explore" && <Explore filtered={filtered} cols={cols} dimGroups={dimGroups} pivot={pivot} setPivot={setPivot} />}
+          {tab === "trends" && <Trends filtered={filtered} cols={cols} dimGroups={dimGroups} dim={trendDim} setDim={setTrendDim} share={trendShare} setShare={setTrendShare} />}
           {tab === "dark" && <Darkness filtered={filtered} vodOnly={vodOnly} setVodOnly={setVodOnly} />}
           {tab === "beats" && <Beats filtered={filtered} hasGeo={hasGeo} rows={rows} />}
-          {tab === "records" && <Records filtered={filtered} page={page} setPage={setPage} />}
+          {tab === "records" && <Records filtered={filtered} cols={cols} extDims={extAvailable} page={page} setPage={setPage} />}
           {tab === "notes" && <FieldNotes meta={meta} />}
         </main>
       </div>
@@ -234,9 +269,46 @@ const Stamp = ({ label, value }) => (
 );
 
 /* ── filter rail ── */
-function FilterRail({ sel, toggle, clearAll, counts, yr, setYr, bounds, hrRange, setHrRange, activeCount }) {
+function DimFilter({ d, sel, toggle, counts, open, setOpen }) {
+  const m = counts[d.k] || new Map();
+  let opts = [...m.entries()];
+  if (d.fixed) { const order = new Map(d.fixed.map((v, i) => [String(v), i])); opts.sort((a, b) => (order.get(a[0]) ?? 99) - (order.get(b[0]) ?? 99)); }
+  else opts.sort((a, b) => b[1] - a[1]);
+  const cap = d.cap || 12; const shown = opts.slice(0, cap); const extra = opts.length - shown.length;
+  const isOpen = !!open[d.k]; const nSel = sel[d.k]?.size || 0;
+  return (
+    <div className="mb-2" style={{ borderTop: `1px solid ${T.faint}` }}>
+      <button onClick={() => setOpen((o) => ({ ...o, [d.k]: !o[d.k] }))} className="w-full flex justify-between items-center py-2 text-left"
+        style={{ background: "none", border: "none", cursor: "pointer", color: T.ink }}>
+        <span className="text-xs font-semibold" style={{ letterSpacing: "0.03em" }}>{d.label}{nSel ? ` · ${nSel}` : ""}</span>
+        <span className="text-xs" style={{ color: T.sub }}>{isOpen ? "–" : "+"}</span>
+      </button>
+      {isOpen && (
+        <div className="pb-2" style={{ maxHeight: 210, overflowY: "auto" }}>
+          {shown.map(([v, n]) => (
+            <label key={v} className="flex items-center gap-2 py-0.5 text-xs" style={{ cursor: "pointer" }}>
+              <input type="checkbox" checked={sel[d.k]?.has(v) || false} onChange={() => toggle(d.k, v)} style={{ accentColor: T.indigo }} />
+              <span className="flex-1 truncate" title={v}>{v}</span>
+              <span style={{ color: T.sub, fontFamily: "'IBM Plex Mono', monospace" }}>{fmtN(n)}</span>
+            </label>
+          ))}
+          {extra > 0 && <div className="text-xs pt-1" style={{ color: T.sub }}>+{extra} more (use Explore tab)</div>}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function FilterRail({ sel, toggle, clearAll, counts, extDims, yr, setYr, bounds, hrRange, setHrRange, activeCount }) {
   const [open, setOpen] = useState({ raceStd: true, res: true, after: true });
-  const groups = FILTER_KEYS.map((k) => dimBy[k]);
+  const [openGroups, setOpenGroups] = useState({});
+  const baseDims = FILTER_KEYS.map((k) => dimBy[k]);
+  const extGroups = [];
+  for (const d of extDims) {
+    let g = extGroups.find((x) => x.name === d.group);
+    if (!g) extGroups.push(g = { name: d.group, dims: [] });
+    g.dims.push(d);
+  }
   return (
     <aside className="shrink-0 px-3 py-4" style={{ width: 236, background: T.panel, borderRight: `1px solid ${T.line}` }}>
       <div className="flex items-center justify-between mb-3">
@@ -252,37 +324,29 @@ function FilterRail({ sel, toggle, clearAll, counts, yr, setYr, bounds, hrRange,
       <RangeBlock label="Hour of day" lo={hrRange[0]} hi={hrRange[1]} min={0} max={23}
         onLo={(v) => setHrRange([Math.min(v, hrRange[1]), hrRange[1]])} onHi={(v) => setHrRange([hrRange[0], Math.max(v, hrRange[0])])} />
 
-      {groups.map((d) => {
-        const m = counts[d.k] || new Map();
-        let opts = [...m.entries()];
-        if (d.fixed) { const order = new Map(d.fixed.map((v, i) => [String(v), i])); opts.sort((a, b) => (order.get(a[0]) ?? 99) - (order.get(b[0]) ?? 99)); }
-        else opts.sort((a, b) => b[1] - a[1]);
-        const cap = d.cap || 12; const shown = opts.slice(0, cap); const extra = opts.length - shown.length;
-        const isOpen = !!open[d.k]; const nSel = sel[d.k]?.size || 0;
+      {baseDims.map((d) => <DimFilter key={d.k} d={d} sel={sel} toggle={toggle} counts={counts} open={open} setOpen={setOpen} />)}
+
+      {extGroups.map((g) => {
+        const gOpen = !!openGroups[g.name];
+        const gSel = g.dims.reduce((a, d) => a + (sel[d.k]?.size || 0), 0);
         return (
-          <div key={d.k} className="mb-2" style={{ borderTop: `1px solid ${T.faint}` }}>
-            <button onClick={() => setOpen((o) => ({ ...o, [d.k]: !o[d.k] }))} className="w-full flex justify-between items-center py-2 text-left"
+          <div key={g.name} className="mb-1" style={{ borderTop: `2px solid ${T.line}` }}>
+            <button onClick={() => setOpenGroups((o) => ({ ...o, [g.name]: !o[g.name] }))}
+              className="w-full flex justify-between items-center py-2 text-left"
               style={{ background: "none", border: "none", cursor: "pointer", color: T.ink }}>
-              <span className="text-xs font-semibold" style={{ letterSpacing: "0.03em" }}>{d.label}{nSel ? ` · ${nSel}` : ""}</span>
-              <span className="text-xs" style={{ color: T.sub }}>{isOpen ? "–" : "+"}</span>
+              <span className="text-xs font-semibold" style={{ fontFamily: "'Barlow Condensed', sans-serif", letterSpacing: "0.05em", textTransform: "uppercase" }}>
+                {g.name}{gSel ? ` · ${gSel}` : ""}
+              </span>
+              <span className="text-xs" style={{ color: T.sub }}>{gOpen ? "–" : "+"}</span>
             </button>
-            {isOpen && (
-              <div className="pb-2" style={{ maxHeight: 210, overflowY: "auto" }}>
-                {shown.map(([v, n]) => (
-                  <label key={v} className="flex items-center gap-2 py-0.5 text-xs" style={{ cursor: "pointer" }}>
-                    <input type="checkbox" checked={sel[d.k]?.has(v) || false} onChange={() => toggle(d.k, v)} style={{ accentColor: T.indigo }} />
-                    <span className="flex-1 truncate" title={v}>{v}</span>
-                    <span style={{ color: T.sub, fontFamily: "'IBM Plex Mono', monospace" }}>{fmtN(n)}</span>
-                  </label>
-                ))}
-                {extra > 0 && <div className="text-xs pt-1" style={{ color: T.sub }}>+{extra} more (use Explore tab)</div>}
-              </div>
-            )}
+            {gOpen && g.dims.map((d) => <DimFilter key={d.k} d={d} sel={sel} toggle={toggle} counts={counts} open={open} setOpen={setOpen} />)}
           </div>
         );
       })}
       <p className="text-xs mt-3" style={{ color: T.sub, lineHeight: 1.5 }}>
         Filters apply to every tab. Counts beside options are unfiltered totals.
+        Dimensions appear only when the loaded file has data for them; year ranges
+        beside a name show the era that collected it.
       </p>
     </aside>
   );
@@ -339,9 +403,9 @@ function Overview({ filtered, agg }) {
     </div>
   );
 }
-function topCounts(rows, dim, cap) {
+function topCounts(rows, dim, cap, cols) {
   const m = new Map();
-  for (const r of rows) { const v = dval(dim, r); m.set(v, (m.get(v) || 0) + 1); }
+  for (const r of rows) { const v = dval(dim, r, cols); m.set(v, (m.get(v) || 0) + 1); }
   const arr = [...m.entries()].sort((a, b) => b[1] - a[1]);
   const top = arr.slice(0, cap); const rest = arr.slice(cap).reduce((a, [, n]) => a + n, 0);
   if (rest) top.push(["All other", rest]);
@@ -379,10 +443,10 @@ function HBars({ data, total }) {
 }
 
 /* ── explore: pivot builder ── */
-function Explore({ filtered, pivot, setPivot }) {
+function Explore({ filtered, cols, dimGroups, pivot, setPivot }) {
   const { row, col, metric } = pivot;
   const rd = dimBy[row], cd = col === "none" ? null : dimBy[col];
-  const table = useMemo(() => buildPivot(filtered, rd, cd), [filtered, rd, cd]);
+  const table = useMemo(() => buildPivot(filtered, rd, cd, cols), [filtered, rd, cd, cols]);
   const cellVal = (c, rowTot, colTot, grand) => {
     switch (metric) {
       case "count": return fmtN(c.n);
@@ -420,8 +484,8 @@ function Explore({ filtered, pivot, setPivot }) {
   return (
     <div>
       <div className="flex flex-wrap gap-3 items-end mb-3">
-        <Sel label="Rows" value={row} onChange={(v) => setPivot({ ...pivot, row: v })} opts={DIMS.map((d) => [d.k, d.label])} />
-        <Sel label="Columns" value={col} onChange={(v) => setPivot({ ...pivot, col: v })} opts={[["none", "(none)"], ...DIMS.map((d) => [d.k, d.label])]} />
+        <Sel label="Rows" value={row} onChange={(v) => setPivot({ ...pivot, row: v })} groups={dimGroups} />
+        <Sel label="Columns" value={col} onChange={(v) => setPivot({ ...pivot, col: v })} groups={dimGroups} prepend={[["none", "(none)"]]} />
         <Sel label="Metric" value={metric} onChange={(v) => setPivot({ ...pivot, metric: v })} opts={METRICS.map((m) => [m.k, m.label])} />
         <button onClick={download} className="text-xs px-2 py-1 ml-auto" style={{ border: `1px solid ${T.line}`, background: T.paper, cursor: "pointer" }}>
           Download table CSV
@@ -470,21 +534,21 @@ function Explore({ filtered, pivot, setPivot }) {
     </div>
   );
 }
-function buildPivot(rows, rd, cd) {
+function buildPivot(rows, rd, cd, cols) {
   const mk = () => ({ n: 0, sc: 0, hit: 0, cit: 0, aY: 0, aN: 0, durSum: 0, durN: 0 });
   const add = (o, r) => {
     o.n++; if (r.sc) o.sc++; if (r.hit) o.hit++; if (r.res === "Citation") o.cit++;
     if (r.after === "Yes") o.aY++; else if (r.after === "No") o.aN++;
     if (r.dur != null && r.dur >= 0 && r.dur <= 180) { o.durSum += r.dur; o.durN++; }
   };
-  const rowKeys = orderedKeys(rows, rd), colKeys = cd ? orderedKeys(rows, cd) : ["Value"];
+  const rowKeys = orderedKeys(rows, rd, cols), colKeys = cd ? orderedKeys(rows, cd, cols) : ["Value"];
   const rSet = new Set(rowKeys), cSet = new Set(colKeys);
   const grid = new Map(); const rowTots = new Map(); const colTots = colKeys.map(mk); const grand = mk();
   for (const k of rowKeys) { grid.set(k, colKeys.map(mk)); rowTots.set(k, mk()); }
   const ci = new Map(colKeys.map((k, i) => [k, i]));
   for (const r of rows) {
-    let rk = dval(rd, r); if (!rSet.has(rk)) rk = "All other"; 
-    let ck = cd ? dval(cd, r) : "Value"; if (cd && !cSet.has(ck)) ck = "All other";
+    let rk = dval(rd, r, cols); if (!rSet.has(rk)) rk = "All other";
+    let ck = cd ? dval(cd, r, cols) : "Value"; if (cd && !cSet.has(ck)) ck = "All other";
     const cells = grid.get(rk); if (!cells) continue;
     const i = ci.get(ck); if (i == null) continue;
     add(cells[i], r); add(rowTots.get(rk), r); add(colTots[i], r); add(grand, r);
@@ -492,9 +556,9 @@ function buildPivot(rows, rd, cd) {
   let maxCell = 1; for (const cells of grid.values()) for (const c of cells) if (c.n > maxCell) maxCell = c.n;
   return { cols: colKeys, rows: rowKeys.map((k) => ({ label: String(k), cells: grid.get(k), tot: rowTots.get(k) })), colTots, grand, maxCell };
 }
-function orderedKeys(rows, d) {
+function orderedKeys(rows, d, cols) {
   const m = new Map();
-  for (const r of rows) { const v = dval(d, r); m.set(v, (m.get(v) || 0) + 1); }
+  for (const r of rows) { const v = dval(d, r, cols); m.set(v, (m.get(v) || 0) + 1); }
   let keys = [...m.keys()];
   if (d.fixed) { const order = new Map(d.fixed.map((v, i) => [String(v), i])); keys.sort((a, b) => (order.get(String(a)) ?? 99) - (order.get(String(b)) ?? 99)); }
   else if (d.num) keys.sort((a, b) => a - b);
@@ -506,13 +570,13 @@ function orderedKeys(rows, d) {
 }
 
 /* ── trends ── */
-function Trends({ filtered, dim, setDim, share, setShare }) {
+function Trends({ filtered, cols, dimGroups, dim, setDim, share, setShare }) {
   const d = dimBy[dim];
   const data = useMemo(() => {
     const years = new Map();
     const catCount = new Map();
     for (const r of filtered) if (r.y) {
-      const v = dval(d, r); catCount.set(v, (catCount.get(v) || 0) + 1);
+      const v = dval(d, r, cols); catCount.set(v, (catCount.get(v) || 0) + 1);
       const y = years.get(r.y) || { y: r.y, _n: 0 }; y._n++; y[v] = (y[v] || 0) + 1; years.set(r.y, y);
     }
     const cats = [...catCount.entries()].sort((a, b) => b[1] - a[1]).slice(0, 8).map(([k]) => k);
@@ -522,12 +586,12 @@ function Trends({ filtered, dim, setDim, share, setShare }) {
       return o;
     });
     return { rows, cats };
-  }, [filtered, d, share]);
+  }, [filtered, cols, d, share]);
   return (
     <Panel title={`${d.label} by year — top ${data.cats.length} categories`}
       note="Reading shares (toggle) removes the effect of total stop volume, which fell sharply in 2020–22.">
       <div className="flex gap-3 items-end mb-2">
-        <Sel label="Dimension" value={dim} onChange={setDim} opts={DIMS.map((x) => [x.k, x.label])} />
+        <Sel label="Dimension" value={dim} onChange={setDim} groups={dimGroups} />
         <label className="text-xs flex items-center gap-1" style={{ cursor: "pointer" }}>
           <input type="checkbox" checked={share} onChange={(e) => setShare(e.target.checked)} style={{ accentColor: T.indigo }} />
           Show as % of year's stops
@@ -683,22 +747,41 @@ function GeoMap({ filtered }) {
 }
 
 /* ── records ── */
-function Records({ filtered, page, setPage }) {
+function Records({ filtered, cols, extDims, page, setPage }) {
   const PER = 50;
   const pages = Math.max(1, Math.ceil(filtered.length / PER));
   const p = Math.min(page, pages - 1);
   const slice = filtered.slice(p * PER, p * PER + PER);
+  const [openRow, setOpenRow] = useState(null);
+  const baseDetail = [
+    ["date", "Date"], ["time", "Time"], ["dow", "Day of week"], ["raceStd", "Race (harmonized)"],
+    ["race", "Race (as recorded)"], ["sex", "Sex"], ["age", "Age band"], ["reason", "Reason"],
+    ["mv", "Moving violation"], ["res", "Result"], ["beat", "Beat"], ["make", "Vehicle make"],
+    ["op", "Driver from Oak Park"], ["after", "After sunset"], ["light", "Light condition"],
+    ["sunset", "Sunset"],
+  ];
+  const detailFor = (r) => {
+    const out = baseDetail.map(([k, l]) => [l, String(r[k] ?? "") || "—"]);
+    out.push(["Duration (min)", r.dur == null ? "—" : String(r.dur)]);
+    out.push(["Search conducted", r.sc ? "Yes" : "No"], ["Contraband found", r.hit ? "Yes" : "No"],
+      ["Consent requested", r.csr ? "Yes" : "No"], ["Dog sniff", r.dog ? "Yes" : "No"]);
+    if (cols) {
+      for (const d of extDims) { const v = cols.get(d.k, r.i); if (v !== "") out.push([d.label, v]); }
+      for (const d of DETAIL_COLS) { const v = cols.get(d.k, r.i); if (v !== "") out.push([d.label, v]); }
+    }
+    return out;
+  };
   const exportCSV = () => {
     const head = ["DateOfStop", "TimeOfStop", "Year", "DayOfWeek", "Hour", "DriverRace", "RaceHarmonized", "Sex", "AgeBand", "Reason", "MovingViolation", "Result", "Beat", "AfterSunset", "LightCondition", "Sunset", "DriverFromOakPark", "VehicleMake", "DurationMin", "SearchConducted", "ContrabandFound", "ConsentRequested", "DogSniff"];
     const lines = [head.join(",")];
     for (const r of filtered) lines.push([r.date, r.time, r.y, r.dow, r.hr ?? "", csvq(r.race), csvq(r.raceStd), r.sex, csvq(r.age), csvq(r.reason), csvq(r.mv), csvq(r.res), csvq(r.beat), r.after, r.light, r.sunset, r.op, csvq(r.make), r.dur ?? "", r.sc ? "Yes" : "No", r.hit ? "Yes" : "No", r.csr ? "Yes" : "No", r.dog ? "Yes" : "No"].join(","));
     saveText(lines.join("\n"), `oak_park_stops_filtered_${filtered.length}.csv`);
   };
-  const cols = [["date", "Date"], ["time", "Time"], ["raceStd", "Race"], ["sex", "Sex"], ["age", "Age"], ["reason", "Reason"], ["res", "Result"], ["beat", "Beat"], ["after", "After sunset"], ["make", "Make"]];
+  const tableCols = [["date", "Date"], ["time", "Time"], ["raceStd", "Race"], ["sex", "Sex"], ["age", "Age"], ["reason", "Reason"], ["res", "Result"], ["beat", "Beat"], ["after", "After sunset"], ["make", "Make"]];
   return (
     <div>
       <div className="flex items-center gap-3 mb-2">
-        <span className="text-xs" style={{ color: T.sub }}>{fmtN(filtered.length)} records match the filters</span>
+        <span className="text-xs" style={{ color: T.sub }}>{fmtN(filtered.length)} records match the filters · click a row for every recorded field</span>
         <button onClick={exportCSV} className="text-xs px-2 py-1 ml-auto" style={{ border: `1px solid ${T.line}`, background: T.paper, cursor: "pointer" }}>
           Export filtered CSV ({fmtN(filtered.length)} rows, 23 columns)
         </button>
@@ -706,15 +789,15 @@ function Records({ filtered, page, setPage }) {
       <div style={{ overflowX: "auto", background: T.panel, border: `1px solid ${T.line}` }}>
         <table className="text-xs w-full" style={{ borderCollapse: "collapse" }}>
           <thead><tr style={{ borderBottom: `2px solid ${T.ink}` }}>
-            {cols.map(([k, l]) => <th key={k} className="text-left px-2 py-1.5" style={{ whiteSpace: "nowrap" }}>{l}</th>)}
+            <th className="px-1 py-1.5" style={{ width: 18 }}></th>
+            {tableCols.map(([k, l]) => <th key={k} className="text-left px-2 py-1.5" style={{ whiteSpace: "nowrap" }}>{l}</th>)}
             <th className="text-left px-2 py-1.5">Search</th>
           </tr></thead>
           <tbody>
-            {slice.map((r, i) => (
-              <tr key={i} style={{ borderBottom: `1px solid ${T.faint}` }}>
-                {cols.map(([k]) => <td key={k} className="px-2 py-1" style={{ whiteSpace: "nowrap", fontFamily: k === "date" || k === "time" ? "'IBM Plex Mono', monospace" : undefined }}>{k === "after" && r[k] === "Yes" ? <Tag c={T.indigo}>Yes</Tag> : String(r[k] ?? "")}</td>)}
-                <td className="px-2 py-1">{r.sc ? <Tag c={r.hit ? T.oxide : T.sub}>{r.hit ? "Search · hit" : "Search"}</Tag> : ""}</td>
-              </tr>
+            {slice.map((r) => (
+              <RecordRow key={r.i} r={r} tableCols={tableCols}
+                open={openRow === r.i} onToggle={() => setOpenRow(openRow === r.i ? null : r.i)}
+                detailFor={detailFor} />
             ))}
           </tbody>
         </table>
@@ -725,6 +808,32 @@ function Records({ filtered, page, setPage }) {
         <button disabled={p >= pages - 1} onClick={() => setPage(p + 1)} className="px-2 py-1" style={{ border: `1px solid ${T.line}`, background: T.paper, cursor: p < pages - 1 ? "pointer" : "default", color: p < pages - 1 ? T.ink : T.line }}>Next</button>
       </div>
     </div>
+  );
+}
+function RecordRow({ r, tableCols, open, onToggle, detailFor }) {
+  return (
+    <>
+      <tr style={{ borderBottom: `1px solid ${T.faint}`, cursor: "pointer", background: open ? T.faint : undefined }}
+        onClick={onToggle}>
+        <td className="px-1 py-1 text-center" style={{ color: T.sub }}>{open ? "▾" : "▸"}</td>
+        {tableCols.map(([k]) => <td key={k} className="px-2 py-1" style={{ whiteSpace: "nowrap", fontFamily: k === "date" || k === "time" ? "'IBM Plex Mono', monospace" : undefined }}>{k === "after" && r[k] === "Yes" ? <Tag c={T.indigo}>Yes</Tag> : String(r[k] ?? "")}</td>)}
+        <td className="px-2 py-1">{r.sc ? <Tag c={r.hit ? T.oxide : T.sub}>{r.hit ? "Search · hit" : "Search"}</Tag> : ""}</td>
+      </tr>
+      {open && (
+        <tr style={{ borderBottom: `1px solid ${T.line}` }}>
+          <td colSpan={tableCols.length + 2} className="px-3 py-2" style={{ background: T.paper }}>
+            <div className="grid gap-x-6 gap-y-1" style={{ gridTemplateColumns: "repeat(auto-fill, minmax(240px, 1fr))" }}>
+              {detailFor(r).map(([l, v]) => (
+                <div key={l} className="flex justify-between gap-2 text-xs" style={{ borderBottom: `1px dotted ${T.faint}` }}>
+                  <span style={{ color: T.sub }}>{l}</span>
+                  <span style={{ fontFamily: "'IBM Plex Mono', monospace", textAlign: "right" }}>{v}</span>
+                </div>
+              ))}
+            </div>
+          </td>
+        </tr>
+      )}
+    </>
   );
 }
 const Tag = ({ c, children }) => (
@@ -796,13 +905,20 @@ function LoadScreen({ loadFile, progress, err, fileRef }) {
 }
 
 /* ── shared bits ── */
-function Sel({ label, value, onChange, opts }) {
+function Sel({ label, value, onChange, opts, groups, prepend }) {
   return (
     <label className="text-xs">
       <span className="block mb-0.5 font-semibold" style={{ letterSpacing: "0.03em" }}>{label}</span>
       <select value={value} onChange={(e) => onChange(e.target.value)} className="px-1 py-1 text-xs"
         style={{ border: `1px solid ${T.line}`, background: T.panel, minWidth: 150 }}>
-        {opts.map(([k, l]) => <option key={k} value={k}>{l}</option>)}
+        {prepend && prepend.map(([k, l]) => <option key={k} value={k}>{l}</option>)}
+        {groups
+          ? groups.map((g) => (
+              <optgroup key={g.name} label={g.name}>
+                {g.opts.map(([k, l]) => <option key={k} value={k}>{l}</option>)}
+              </optgroup>
+            ))
+          : opts.map(([k, l]) => <option key={k} value={k}>{l}</option>)}
       </select>
     </label>
   );
